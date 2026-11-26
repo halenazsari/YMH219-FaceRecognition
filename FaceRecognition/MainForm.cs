@@ -11,6 +11,7 @@ public class MainForm : Form
 {
     private readonly CameraService _camera = new();
     private FaceProcessor? _processor;
+    private readonly FaceDataset _dataset = new();
     private int _frameInFlight; // UI meşgulken yeni kare göndermemek için (0/1)
 
     // Üst çubuk
@@ -22,6 +23,14 @@ public class MainForm : Form
     // Görüntü ve sonuçlar
     private readonly PictureBox _picture = new();
     private readonly ListBox _lstResults = new();
+
+    // Eğitim / veri ekleme paneli
+    private readonly TextBox _txtLabel = new();
+    private readonly Button _btnAddSample = new();
+    private readonly Button _btnTrain = new();
+    private readonly NumericUpDown _numThreshold = new();
+    private readonly ListBox _lstDataset = new();
+    private readonly Label _lblModel = new();
 
     public MainForm()
     {
@@ -66,6 +75,7 @@ public class MainForm : Form
         _lstResults.Font = new Font("Segoe UI", 10);
         grpResults.Controls.Add(_lstResults);
         right.Controls.Add(grpResults);
+        right.Controls.Add(BuildTrainingPanel());
 
         _picture.Dock = DockStyle.Fill;
         _picture.SizeMode = PictureBoxSizeMode.Zoom;
@@ -74,6 +84,52 @@ public class MainForm : Form
         Controls.Add(_picture);
         Controls.Add(right);
         Controls.Add(top);
+    }
+
+    private GroupBox BuildTrainingPanel()
+    {
+        var grp = new GroupBox { Text = "Eğitim / Veri Ekleme", Dock = DockStyle.Top, Height = 330, Padding = new Padding(8) };
+
+        var lblName = new Label { Text = "Etiket (kişi adı):", Location = new System.Drawing.Point(10, 24), AutoSize = true };
+        _txtLabel.Location = new System.Drawing.Point(10, 44);
+        _txtLabel.Width = 240;
+        _txtLabel.MaxLength = 30;
+
+        _btnAddSample.Text = "➕ Yüzü Örnek Olarak Kaydet";
+        _btnAddSample.Location = new System.Drawing.Point(10, 74);
+        _btnAddSample.Size = new System.Drawing.Size(240, 30);
+        _btnAddSample.Click += (_, _) => AddSample();
+
+        _btnTrain.Text = "🧠 Modeli Eğit";
+        _btnTrain.Location = new System.Drawing.Point(10, 110);
+        _btnTrain.Size = new System.Drawing.Size(240, 30);
+        _btnTrain.Click += (_, _) => TrainModel(showMessages: true);
+
+        var lblThreshold = new Label { Text = "Tanıma eşiği (uzaklık):", Location = new System.Drawing.Point(10, 152), AutoSize = true };
+        _numThreshold.Location = new System.Drawing.Point(160, 148);
+        _numThreshold.Width = 90;
+        _numThreshold.Minimum = 20;
+        _numThreshold.Maximum = 200;
+        _numThreshold.Value = (decimal)FaceRecognizerService.DefaultThreshold;
+        _numThreshold.ValueChanged += (_, _) =>
+        {
+            if (_processor is not null) _processor.Threshold = (double)_numThreshold.Value;
+        };
+
+        _lblModel.Location = new System.Drawing.Point(10, 180);
+        _lblModel.AutoSize = true;
+        _lblModel.Font = new Font("Segoe UI", 9, FontStyle.Bold);
+
+        var lblData = new Label { Text = "Örnek kümesi (etiket: adet):", Location = new System.Drawing.Point(10, 204), AutoSize = true };
+        _lstDataset.Location = new System.Drawing.Point(10, 224);
+        _lstDataset.Size = new System.Drawing.Size(240, 92);
+        _lstDataset.IntegralHeight = false;
+
+        grp.Controls.AddRange(new Control[]
+        {
+            lblName, _txtLabel, _btnAddSample, _btnTrain, lblThreshold, _numThreshold, _lblModel, lblData, _lstDataset
+        });
+        return grp;
     }
 
     private static void SetupButton(Button button, string text, EventHandler onClick)
@@ -88,7 +144,10 @@ public class MainForm : Form
     {
         try
         {
-            _processor = new FaceProcessor(new FaceDetector());
+            _processor = new FaceProcessor(new FaceDetector(), new FaceRecognizerService());
+            RefreshDataset();
+            if (_dataset.GetSampleCounts().Values.Sum() >= 2)
+                TrainModel(showMessages: false); // Önceden kaydedilmiş örnekler varsa otomatik eğit
         }
         catch (Exception ex) when (ex is FileNotFoundException or InvalidDataException)
         {
@@ -179,6 +238,82 @@ public class MainForm : Form
             _lstResults.Items.Add("(Görüntüde yüz bulunamadı)");
     }
 
+    /// <summary>Son karedeki en büyük yüzü, yazılan etiketle örnek kümesine ekler.</summary>
+    private void AddSample()
+    {
+        if (_processor is null)
+            return;
+
+        string label = _txtLabel.Text.Trim();
+        if (label.Length == 0)
+        {
+            ShowWarning("Lütfen önce bir etiket (kişi adı) yazın.");
+            _txtLabel.Focus();
+            return;
+        }
+
+        using Mat? face = _processor.GetLastFace();
+        if (face is null)
+        {
+            ShowWarning("Görüntüde yüz bulunamadı. Kamerayı açın veya yüz içeren bir resim seçin.");
+            return;
+        }
+
+        try
+        {
+            _dataset.AddSample(label, face);
+            RefreshDataset();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OpenCVException)
+        {
+            ShowError($"Örnek kaydedilemedi: {ex.Message}", "Hata");
+        }
+    }
+
+    private void TrainModel(bool showMessages)
+    {
+        if (_processor is null)
+            return;
+
+        List<(string Label, Mat Face)> samples = _dataset.LoadSamples();
+        try
+        {
+            _processor.Train(samples);
+            int labelCount = samples.Select(s => s.Label).Distinct().Count();
+            if (showMessages)
+            {
+                string note = labelCount < 2 ? "\n\nNot: Tek etiket var; diğer yüzler eşiğe göre 'Bilinmeyen' sayılır." : "";
+                MessageBox.Show(this, $"Model {samples.Count} örnek ve {labelCount} etiketle eğitildi.{note}",
+                    "Eğitim Tamamlandı", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            if (showMessages) ShowWarning(ex.Message);
+        }
+        catch (OpenCVException ex)
+        {
+            if (showMessages) ShowError($"Model eğitilemedi: {ex.Message}", "Hata");
+        }
+        finally
+        {
+            foreach (var sample in samples)
+                sample.Face.Dispose();
+            UpdateUi();
+        }
+    }
+
+    private void RefreshDataset()
+    {
+        _lstDataset.BeginUpdate();
+        _lstDataset.Items.Clear();
+        foreach (var (label, count) in _dataset.GetSampleCounts())
+            _lstDataset.Items.Add($"{label}: {count} örnek");
+        if (_lstDataset.Items.Count == 0)
+            _lstDataset.Items.Add("(henüz örnek yok)");
+        _lstDataset.EndUpdate();
+    }
+
     /// <summary>UI iş parçacığında: kareyi ve sonuç listesini günceller.</summary>
     private void ShowFrame(Bitmap bitmap, List<FaceResult> results)
     {
@@ -202,12 +337,20 @@ public class MainForm : Form
         _btnStartCamera.Enabled = ready && !running;
         _btnStopCamera.Enabled = running;
         _btnSelectImage.Enabled = ready;
+        _btnAddSample.Enabled = _btnTrain.Enabled = _numThreshold.Enabled = ready;
+
+        bool trained = _processor?.IsTrained == true;
+        _lblModel.Text = trained ? "Model: eğitildi ✔ (tanıma açık)" : "Model: eğitilmedi (yalnızca algılama)";
+        _lblModel.ForeColor = trained ? Color.ForestGreen : Color.DarkOrange;
 
         (_lblStatus.Text, _lblStatus.ForeColor) =
             !ready ? ("✖ Model yüklenemedi", Color.Firebrick)
             : running ? ("● Kamera açık", Color.ForestGreen)
             : ("○ Kamera kapalı", Color.DimGray);
     }
+
+    private void ShowWarning(string message) =>
+        MessageBox.Show(this, message, "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
 
     private void ShowError(string message, string title) =>
         MessageBox.Show(this, message, title, MessageBoxButtons.OK, MessageBoxIcon.Error);
