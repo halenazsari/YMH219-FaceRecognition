@@ -12,6 +12,8 @@ public class MainForm : Form
     private readonly CameraService _camera = new();
     private FaceProcessor? _processor;
     private readonly FaceDataset _dataset = new();
+    private readonly DetectedFaceSaver _faceSaver = new();
+    private volatile bool _saveDetectedFaces; // Kamera iş parçacığından okunur
     private int _frameInFlight; // UI meşgulken yeni kare göndermemek için (0/1)
 
     // Üst çubuk
@@ -31,6 +33,7 @@ public class MainForm : Form
     private readonly NumericUpDown _numThreshold = new();
     private readonly ListBox _lstDataset = new();
     private readonly Label _lblModel = new();
+    private readonly CheckBox _chkSaveFaces = new();
 
     public MainForm()
     {
@@ -66,7 +69,12 @@ public class MainForm : Form
         _lblStatus.AutoSize = true;
         _lblStatus.Font = new Font("Segoe UI", 10, FontStyle.Bold);
         _lblStatus.Margin = new Padding(12, 8, 3, 3);
-        top.Controls.AddRange(new Control[] { _btnStartCamera, _btnStopCamera, _btnSelectImage, _lblStatus });
+        _chkSaveFaces.Text = "Algılanan yüzleri klasöre kaydet";
+        _chkSaveFaces.AutoSize = true;
+        _chkSaveFaces.Margin = new Padding(12, 9, 3, 3);
+        _chkSaveFaces.CheckedChanged += (_, _) => _saveDetectedFaces = _chkSaveFaces.Checked;
+
+        top.Controls.AddRange(new Control[] { _btnStartCamera, _btnStopCamera, _btnSelectImage, _chkSaveFaces, _lblStatus });
 
         var right = new Panel { Dock = DockStyle.Right, Width = 280, Padding = new Padding(6) };
         var grpResults = new GroupBox { Text = "Algılanan Yüzler", Dock = DockStyle.Fill };
@@ -196,7 +204,10 @@ public class MainForm : Form
         try
         {
             Cv2.Flip(frame, frame, FlipMode.Y); // Ayna görüntüsü daha doğal görünür
+            using Mat? clean = _saveDetectedFaces ? frame.Clone() : null;
             List<FaceResult> results = _processor.Process(frame);
+            if (clean is not null)
+                SaveDetectedFaces(clean, results, force: false);
             Bitmap bitmap = frame.ToBitmap();
             if (!RunOnUi(() => ShowFrame(bitmap, results)))
             {
@@ -232,10 +243,36 @@ public class MainForm : Form
             return;
         }
 
+        using Mat? clean = _saveDetectedFaces ? image.Clone() : null;
         List<FaceResult> results = _processor.Process(image);
+        if (clean is not null)
+        {
+            int saved = SaveDetectedFaces(clean, results, force: true);
+            if (saved > 0)
+                _lblStatus.Text = $"{saved} yüz kaydedildi";
+        }
         ShowFrame(image.ToBitmap(), results);
         if (results.Count == 0)
             _lstResults.Items.Add("(Görüntüde yüz bulunamadı)");
+    }
+
+    /// <summary>Algılanan yüzleri DetectedFaces klasörüne kaydeder; hata olursa seçeneği kapatır.</summary>
+    private int SaveDetectedFaces(Mat cleanFrame, List<FaceResult> results, bool force)
+    {
+        try
+        {
+            return _faceSaver.TrySave(cleanFrame, results, force);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OpenCVException)
+        {
+            _saveDetectedFaces = false;
+            RunOnUi(() =>
+            {
+                _chkSaveFaces.Checked = false;
+                ShowError($"Yüzler kaydedilemedi, seçenek kapatıldı:\n{ex.Message}", "Hata");
+            });
+            return 0;
+        }
     }
 
     /// <summary>Son karedeki en büyük yüzü, yazılan etiketle örnek kümesine ekler.</summary>
